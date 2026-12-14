@@ -69,3 +69,7 @@ scripts/pg/node_modules/
 
 # Who is building or shipping from this checkout (scripts/checkout_lock.py).
 .build.lock
+
+# Sim.DCStat runtime state and logs; the tree ships only the synthetic sample.
+dcstat/server/data/dc-data.json
+dcstat/server/data/*.log
