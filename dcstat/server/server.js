@@ -1186,7 +1186,7 @@ loadState();
 
 server.listen(PORT, HOST, () => {
     log('[start] dc-wfsim-stats 监听 http://' + HOST + ':' + PORT + '，历史 ' + state.entries.length + ' 条，采样间隔 ' + Math.round(SAMPLE_MS / 1000) + ' 秒');
-    // 演示模式只读样例数据，不访问上游，避免给评审环境发真实请求。
+    // Demo mode serves the bundled sample and never contacts the upstream feed.
     if (process.env.DC_DEMO !== '1') {
         tickSample();
         pollEngine();
