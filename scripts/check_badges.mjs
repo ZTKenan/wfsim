@@ -2,16 +2,16 @@
 // week and month are archived from the hourly ledger only after the credit
 // pipeline's own ingest progress has passed their end, ranked on the exact work
 // with only equal work tied (1, 1, 3) while the table shows whole points, and
-// every account whose rank
-// reaches the last badge granted one tier once per period; a repeated settlement
-// grants nothing and a settlement that stopped part way resumes from its frozen
-// table; each UTC day settles its accounts' positive points once; crossing 7, 30,
-// 90, 180 or 365 contributed days grants the matching long-term badge and each
-// further whole year a star; a refused device counts for nobody.
+// every account whose rank reaches the last badge granted one tier once per
+// period; a repeated settlement grants nothing and a settlement that stopped part
+// way resumes from its frozen table; each UTC day settles its accounts' positive
+// points once; the long-term badge is derived from those days when it is read, so
+// 7, 30, 90, 180 or 365 contributed days are its stages and each further whole
+// year a star; a refused device counts for nobody.
 //   node scripts/check_badges.mjs
 import { readFileSync } from "node:fs";
-import { BADGES, badgesArchiveOn, closedDay, closedWindow, ledgerThrough, periodStanding, rankBadge,
-  settleBadges, settleContribution, settleDays, settlePeriod } from "../worker/badges.js";
+import { BADGES, badgesArchiveOn, closedDay, closedWindow, contributionOf, contributionState,
+  ledgerThrough, periodStanding, rankBadge, settleBadges, settleDays, settlePeriod } from "../worker/badges.js";
 import { contributionRoute, ranked } from "../worker/contribution.js";
 import { testDb } from "./pg/test_db.mjs";
 
@@ -214,7 +214,8 @@ check("the previous UTC day settles each account's positive points once",
 check("…and a second pass writes it no more",
   (await settleDays(env, Date.parse("2026-06-10T02:00:00.000Z"))) === 0
   && (await A.get("SELECT COUNT(*) AS n FROM record_contribution_days")).n === 21);
-check("no long-term badge before seven contributed days", (await settleContribution(env, NOW)) === 0);
+check("no long-term badge before seven contributed days",
+  contributionState([]).stage === 0 && contributionState(Array(6).fill("2026-01-01")).stage === 0);
 
 const setDays = async (id, n) => {
   await A.run("DELETE FROM record_contribution_days WHERE account = ?", id);
@@ -227,21 +228,23 @@ const setDays = async (id, n) => {
 };
 await newAccount("long");
 await setDays("long", 7);
-check("seven contributed days win the first long-term badge once",
-  (await settleContribution(env, NOW)) === 1
-  && (await A.get("SELECT badge_id FROM record_badge_awards WHERE account = 'long'")).badge_id === "contribution_7"
-  && (await A.get("SELECT count FROM state_account_badge_counts WHERE account = 'long' AND badge_id = 'contribution_7'")).count === 1);
-check("…and a repeated pass grants nothing", (await settleContribution(env, NOW + 1_000)) === 0);
+const seven = await contributionOf(env, "long");
+check("seven contributed days read as the first long-term stage, its day kept",
+  seven.stage === 1 && seven.days === 7 && seven.reached[0].day === "2026-01-07" && seven.next === 30 && seven.toNext === 23,
+  JSON.stringify(seven));
+check("…and no award row is written for it",
+  (await A.get("SELECT COUNT(*) AS n FROM record_badge_awards WHERE account = 'long'")).n === 0);
 await setDays("long", 365);
-check("crossing 30, 90, 180 and 365 days grants each badge once, not the one already held",
-  (await settleContribution(env, NOW)) === 4);
-const held = (await A.all("SELECT badge_id FROM record_badge_awards WHERE account = 'long'")).map((r) => r.badge_id).sort();
-check("…so the account holds all five",
-  held.join() === ["contribution_7", "contribution_30", "contribution_90", "contribution_180", "contribution_365"].sort().join(), held.join());
+check("crossing 30, 90, 180 and 365 days reads every stage from the same rows",
+  (await contributionOf(env, "long")).stage === 5);
+const days365 = (await A.all("SELECT day FROM record_contribution_days WHERE account = 'long' ORDER BY day")).map((r) => r.day);
+const reached = (await contributionOf(env, "long")).reached;
+check("…each at the UTC day that crossed it",
+  reached.every((r) => r.day === days365[r.days - 1]), JSON.stringify(reached));
 await setDays("long", 730);
-check("each further whole year adds a star, and only the new one is granted",
-  (await settleContribution(env, NOW)) === 1
-  && !!(await A.get("SELECT 1 AS one FROM record_badge_awards WHERE account = 'long' AND badge_id = 'contribution_365_star1'")));
+const starred = await contributionOf(env, "long");
+check("each further whole year adds a star, read without a pass",
+  starred.stars === 1 && starred.stage === 5, JSON.stringify(starred));
 
 // A RUN THAT MISSED A PERIOD SETTLES EVERY CLOSED ONE, NOT ONLY THE LATEST.
 await newWork("vw01", "2026-06-16T00", 4_000);
@@ -306,9 +309,9 @@ check("a file from before places were published ranks on its whole points",
     .map((r) => `${r.key}:${r.rank}`).join() === "lg2:1,lg1:2,lg3:2");
 
 const pass = await settleBadges(env, NOW + 2 * H);
-check("the cron's whole pass settles the days, the long-term badges and each period once",
+check("the cron's whole pass settles the days and each period once",
   pass && pass.week && pass.week.already === true && pass.month && pass.month.already === true
-  && typeof pass.days === "number" && typeof pass.contribution === "number", JSON.stringify(pass));
+  && typeof pass.days === "number" && !("contribution" in pass), JSON.stringify(pass));
 check("settlement never writes the compute queue", (await L.get("SELECT COUNT(*) AS n FROM state_compute_work")).n === 0);
 
 if (failures) { console.log(`\ncheck_badges: ${failures} failure(s)`); process.exit(1); }

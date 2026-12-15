@@ -1,13 +1,15 @@
 -- THE CONTRIBUTOR BADGES (worker/badges.js), in the accounts
 -- database beside the ownership spans they are settled from. A closed weekly or
 -- monthly ranking is archived whole, the badges its top twenty earned are
--- granted once, and every UTC day an account settled points in counts toward
--- the long-term contribution badges. Applied by its owner after accounts.sql:
+-- granted once, and every UTC day an account settled points in is a row the
+-- long-term contribution badge is read from. Applied by its owner after accounts.sql:
 --   sudo -u postgres psql -d wfsim_accounts -v ON_ERROR_STOP=1 -c 'SET ROLE wfsim_accounts' -f badge_archive.sql
 
 -- ONE CLOSED CALENDAR PERIOD: `week` is Monday 00:00 to Monday 00:00 UTC, `month`
 -- is the 1st to the 1st, so kind and opening instant are its identity. `rankings`
--- is the final table `[{ account, rank, points }]`, written before its grants.
+-- is the final table `[{ account, rank, points }]`, written before its grants:
+-- `rank` is cut from exact work, so only equal work shares it, while `points` is
+-- the whole-point figure the page shows.
 -- `ledger_through` is the ingest instant the table was frozen at, kept so a
 -- settled period can be read without touching the hourly ledger again.
 -- `settled_at` null means the period is open or a settlement stopped part way: a
@@ -25,9 +27,9 @@ CREATE TABLE IF NOT EXISTS record_badge_periods (
 ALTER TABLE record_badge_periods ADD COLUMN IF NOT EXISTS ledger_through TEXT COLLATE "C";
 
 -- ONE BADGE AN ACCOUNT WON, ONCE. A ranking badge names the period it was won
--- in; a long-term contribution badge has no period and is unique by account and
--- badge. `rank` and `points` are what it was won with, so the grant never has to
--- be recomputed from the ledger; both are null for a badge that has no ranking.
+-- in and carries what it was won with, so the grant never has to be recomputed
+-- from the ledger. A long-term contribution badge is derived from
+-- `record_contribution_days` and never lands here.
 -- ONE TIER PER ACCOUNT AND PERIOD: a retry settles from the frozen ranking, so a
 -- second tier for the same account and period can only come from a mistake, and
 -- the database refuses it.
@@ -47,8 +49,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS badge_awards_without_period
 CREATE INDEX IF NOT EXISTS badge_awards_by_account ON record_badge_awards (account, awarded_at);
 
 -- HOW MANY OF EACH BADGE AN ACCOUNT HOLDS, and when it first and last won one.
--- The count is the level of a long-term contribution badge; `first_at` is when
--- the account won the lowest one.
+-- The count is how many periods the badge was won in; `first_at` is the first of
+-- them and `last_at` the most recent.
 CREATE TABLE IF NOT EXISTS state_account_badge_counts (
   account  TEXT COLLATE "C" NOT NULL REFERENCES entity_accounts (id) ON DELETE CASCADE,
   badge_id TEXT COLLATE "C" NOT NULL,
