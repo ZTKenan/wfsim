@@ -805,7 +805,17 @@ export default {
             // turns the switch on, and the pass never changes the queue's order.
             ...(badgesArchiveOn(f.env) ? [settleBadges(f.env)] : [])]
           : [rollupUsage(f.env), purgeDeleted(f.env), purgeNotices(f.env), purgeFissures(f.env)];
-        (await Promise.allSettled(jobs)).forEach((r) => r.status === "rejected" && console.error("cron", event.cron, r.reason));
+        (await Promise.allSettled(jobs)).forEach((r) => {
+          if (r.status === "rejected") {
+            console.error("cron", event.cron, r.reason);
+            return;
+          }
+          // A BADGE PASS WHOSE CLOSED WINDOW THE LEDGER HAS NOT REACHED is
+          // reported here, not thrown: the next pass retries it.
+          if (r.value && (r.value.week?.overdue || r.value.month?.overdue)) {
+            console.error("badges: settlement overdue", JSON.stringify({ week: r.value.week, month: r.value.month }));
+          }
+        });
       } finally {
         await f.close();
       }

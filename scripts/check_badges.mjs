@@ -7,10 +7,12 @@
 // way resumes from its frozen table; each UTC day settles its accounts' positive
 // points once; the long-term badge is derived from those days when it is read, so
 // 7, 30, 90, 180 or 365 contributed days are its stages and each further whole
-// year a star; a refused device counts for nobody.
+// year a star; a refused device counts for nobody; a window the ledger has not
+// reached is waiting and past six hours overdue, and the explicit backfill restores
+// only periods the ledger has fully credited while the cron settles only closed ones.
 //   node scripts/check_badges.mjs
 import { readFileSync } from "node:fs";
-import { BADGES, badgesArchiveOn, closedDay, closedWindow, contributionOf, contributionState,
+import { BADGES, backfillPeriods, badgesArchiveOn, closedDay, closedWindow, contributionOf, contributionState,
   ledgerThrough, periodStanding, rankBadge, settleBadges, settleDays, settlePeriod } from "../worker/badges.js";
 import { contributionRoute, ranked } from "../worker/contribution.js";
 import { testDb } from "./pg/test_db.mjs";
@@ -136,6 +138,16 @@ check("a period whose window the ledger has not fully credited waits",
   && !(await A.get("SELECT id FROM record_badge_periods WHERE kind = 'week'")));
 check("a kind that is not week or month settles nothing", (await settlePeriod(env, "year", NOW)) === null);
 
+// A WINDOW THE LEDGER HAS NOT REACHED IS WAITING, AND ONLY PAST SIX HOURS OVERDUE.
+const notYet = await settlePeriod(env, "week", NOW);
+check("a waiting window is not overdue two hours past its end",
+  notYet.waiting === "ledger" && notYet.overdue === false && notYet.lag_ms === 2 * H,
+  JSON.stringify(notYet));
+const overdue = await settlePeriod(env, "week", NOW + 8 * H);
+check("…and the same window eight hours past its end is overdue",
+  overdue.waiting === "ledger" && overdue.overdue === true && overdue.lag_ms === 10 * H && overdue.settled === false,
+  JSON.stringify(overdue));
+
 await setThrough("2026-06-15T01:00:00.000Z");
 const settled = await settlePeriod(env, "week", NOW);
 const storedRow = await A.get("SELECT rankings::text AS r, ledger_through FROM record_badge_periods WHERE kind = 'week'");
@@ -201,6 +213,17 @@ check("the closed month is archived from its own window",
 check("…and its grants are the monthly badges",
   (await A.all("SELECT account, badge_id FROM record_badge_awards WHERE badge_id LIKE 'monthly_%' ORDER BY account"))
     .map((r) => `${r.account}:${r.badge_id}`).join() === "m1:monthly_champion,m2:monthly_top3,m3:monthly_top3");
+
+// THE BACKFILL IS AN EXPLICIT COMMAND AND ONLY RESTORES WHAT THE LEDGER CREDITED.
+await setThrough("2026-05-01T00:00:00.000Z");
+const backfill = await backfillPeriods(env, "month", "2026-04-01T00:00:00.000Z", NOW);
+check("a backfill settles the period the ledger credited and skips the one it has not",
+  backfill.settled.length === 1 && backfill.settled[0].starts_at === "2026-04-01T00:00:00.000Z"
+  && backfill.settled[0].settled === true
+  && backfill.skipped.length === 1 && backfill.skipped[0].waiting === "ledger",
+  JSON.stringify(backfill));
+check("the backfill is never part of the cron's pass",
+  !("backfill" in (await settleBadges(env, NOW))));
 
 await setThrough("2026-06-09T23:00:00.000Z");
 check("a day is not settled before the ledger's ingest passes its end",

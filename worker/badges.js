@@ -8,7 +8,10 @@
 // it does nothing unless the worker sets `BADGES_ARCHIVE=1`. Idempotency is the
 // database's own keys: a period with `settled_at`, one award per account and
 // period, and a day with its row are written once, so a repeated settlement — or
-// one that stopped part way — grants nothing twice.
+// one that stopped part way — grants nothing twice. A closed window the ledger has
+// not reached past `OVERDUE_MS` is returned overdue and logged by the cron, and
+// `backfillPeriods` restores a range by hand where the ledger has fully credited
+// it — the cron never backfills.
 import { periodStarts, ranked, WORK_PER_POINT } from "./contribution.js";
 import { iso } from "./instant.js";
 
@@ -17,6 +20,10 @@ import { iso } from "./instant.js";
 export const badgesArchiveOn = (env) => env.BADGES_ARCHIVE === "1";
 
 const DAY_MS = 86_400_000, WEEK_MS = 7 * DAY_MS;
+/// A CLOSED WINDOW THE LEDGER HAS NOT REACHED this long past its end is reported
+/// overdue by every pass that looks at it, so a stalled credit pipeline is a log
+/// line instead of a silently missing badge.
+const OVERDUE_MS = 6 * 3_600_000;
 /// THE CATALOG: the badges the site publishes, and the only place their ids,
 /// English names and thresholds are written. A ranking badge names the ranks of
 /// its period it covers and is granted as it stands; the long-term one names the
@@ -194,7 +201,10 @@ async function settleWindow(env, kind, window, now) {
   ).bind(kind, window.starts_at).first();
   if (frozen && frozen.settled_at) return { kind, ...window, settled: true, already: true, awards: 0 };
   const through = await ledgerThrough(env);
-  if (!through || through < window.ends_at) return { kind, ...window, settled: false, waiting: "ledger", awards: 0 };
+  if (!through || through < window.ends_at) {
+    const lag = now - Date.parse(window.ends_at);
+    return { kind, ...window, settled: false, waiting: "ledger", awards: 0, lag_ms: lag, overdue: lag > OVERDUE_MS };
+  }
   const rankings = frozen ? JSON.parse(frozen.rankings) : await periodStanding(env, window.starts_at, window.ends_at);
   const grants = rankings.filter((r) => r.rank <= RANK_LIMIT)
     .map((r) => ({ a: r.account, b: rankBadge(kind, r.rank), r: r.rank, p: r.points }));
@@ -236,6 +246,32 @@ export async function settlePeriod(env, kind, now = Date.now()) {
   const window = closedWindow(kind, now);
   if (!window || !env.ACCOUNTS || !env.LIBRARY) return null;
   return settleWindow(env, kind, window, now);
+}
+
+/// THE EXPLICIT BACKFILL: every closed period of `kind` from `since` to the last
+/// closed one, but only the ones whose whole window ends at or before the ledger's
+/// through — the table it archives is the one the archive would have written then,
+/// so nothing is guessed. A period the ledger has not fully credited is returned
+/// as skipped and left alone. The cron never calls this; an operator runs it once
+/// against the archived range it wants restored.
+export async function backfillPeriods(env, kind, since, now = Date.now()) {
+  if (!env.ACCOUNTS || !env.LIBRARY) return null;
+  const closed = closedWindow(kind, now);
+  if (!closed) return null;
+  const start = windowAt(kind, since);
+  if (!start) return null;
+  const through = await ledgerThrough(env);
+  const settled = [], skipped = [];
+  for (let cursor = start.starts_at; cursor <= closed.starts_at; ) {
+    const window = windowAt(kind, cursor);
+    if (!through || through < window.ends_at) {
+      skipped.push({ kind, ...window, waiting: "ledger" });
+    } else {
+      settled.push(await settleWindow(env, kind, window, now));
+    }
+    cursor = window.ends_at;
+  }
+  return { kind, from: start.starts_at, to: closed.starts_at, settled, skipped };
 }
 
 /// THE DAYS AN ACCOUNT SETTLED POINTS IN are what the long-term badges count, so
