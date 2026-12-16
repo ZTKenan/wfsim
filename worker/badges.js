@@ -334,6 +334,64 @@ export async function backfillDays(env, since, now = Date.now()) {
   return { from: iso(start).slice(0, 10), to: yesterday.day, settled, skipped };
 }
 
+/// A JUDGED CORRECTION: the operator names the accounts a settled period must no
+/// longer reward. Their rows leave the frozen table and their awards leave the
+/// record; the accounts behind them close up in the same frozen order — tied
+/// ranks stay tied, nothing is ranked again — and each one takes the badge of the
+/// place it now holds, up to the last badge the period grants.
+export async function revokeAwards(env, kind, startsAt, accounts, now = Date.now()) {
+  if (!env.ACCOUNTS || !["week", "month"].includes(kind)) return null;
+  const A = env.ACCOUNTS;
+  const period = await A.prepare("SELECT id, rankings::text AS r FROM record_badge_periods WHERE kind = ?1 AND starts_at = ?2")
+    .bind(kind, startsAt).first();
+  if (!period) return null;
+  const gone = new Set(Array.isArray(accounts) ? accounts : [accounts]);
+  const kept = JSON.parse(period.r).filter((r) => !gone.has(r.account));
+  let rank = 0;
+  let prev = null;
+  for (let i = 0; i < kept.length; i += 1) {
+    if (prev === null || Number(kept[i].points) !== Number(prev)) rank = i + 1;
+    kept[i].rank = rank;
+    prev = kept[i].points;
+  }
+  const wanted = new Map(kept.filter((r) => rankBadge(kind, r.rank))
+    .map((r) => [r.account, rankBadge(kind, r.rank)]));
+  const { results: heldRows } = await A.prepare("SELECT account, badge_id FROM record_badge_awards WHERE period_id = ?")
+    .bind(period.id).all();
+  const held = new Map(heldRows.map((r) => [r.account, r.badge_id]));
+  const writes = [];
+  const take = (account, badge) => {
+    writes.push(A.prepare("DELETE FROM record_badge_awards WHERE period_id = ?1 AND account = ?2").bind(period.id, account));
+    writes.push(A.prepare("DELETE FROM state_account_badge_counts WHERE account = ?1 AND badge_id = ?2 AND count <= 1")
+      .bind(account, badge));
+    writes.push(A.prepare("UPDATE state_account_badge_counts SET count = count - 1 WHERE account = ?1 AND badge_id = ?2")
+      .bind(account, badge));
+  };
+  const give = (account, badge) => {
+    const row = kept.find((r) => r.account === account);
+    writes.push(A.prepare("INSERT INTO record_badge_awards (period_id, account, badge_id, rank, points, awarded_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT DO NOTHING")
+      .bind(period.id, account, badge, row.rank, row.points, iso(now)));
+    writes.push(A.prepare(`INSERT INTO state_account_badge_counts (account, badge_id, count, first_at, last_at)
+      VALUES (?1, ?2, 1, ?3, ?3)
+      ON CONFLICT (account, badge_id) DO UPDATE SET count = state_account_badge_counts.count + 1, last_at = excluded.last_at`)
+      .bind(account, badge, iso(now)));
+  };
+  for (const [account, badge] of held) if (wanted.get(account) !== badge) take(account, badge);
+  for (const [account, badge] of wanted) if (held.get(account) !== badge) give(account, badge);
+  writes.push(A.prepare("UPDATE record_badge_periods SET rankings = (?1::text)::jsonb WHERE id = ?2")
+    .bind(JSON.stringify(kept), period.id));
+  await A.batch(writes);
+  await A.prepare("DELETE FROM state_account_badge_counts WHERE count <= 0").run();
+  return {
+    kind,
+    starts_at: startsAt,
+    removed: [...gone],
+    kept: kept.length,
+    dropped: [...gone].filter((a) => held.has(a)),
+    promoted: [...wanted].filter(([account]) => !held.has(account)).map(([account]) => account),
+  };
+}
+
 /// EVERY CLOSED PERIOD OF `kind` SINCE THE LAST ARCHIVED ONE, so a worker that
 /// missed cron passes settles each period once instead of losing all but the
 /// latest. Returns the run of the closed period it stopped at.

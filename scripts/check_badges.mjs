@@ -13,7 +13,7 @@
 //   node scripts/check_badges.mjs
 import { readFileSync } from "node:fs";
 import { BADGES, backfillDays, backfillPeriods, badgesArchiveOn, closedDay, closedWindow, contributionOf, contributionState,
-  ledgerThrough, periodStanding, rankBadge, settleBadges, settleDays, settlePeriod } from "../worker/badges.js";
+  ledgerThrough, periodStanding, rankBadge, revokeAwards, settleBadges, settleDays, settlePeriod } from "../worker/badges.js";
 import { contributionRoute, ranked } from "../worker/contribution.js";
 import { testDb } from "./pg/test_db.mjs";
 
@@ -203,6 +203,22 @@ check("an interrupted settlement resumes from the frozen table and grants the mi
   && (await A.get("SELECT COUNT(*) AS n FROM record_badge_awards WHERE period_id = ?", weekPeriod.id)).n === 20
   && (await A.get("SELECT badge_id FROM record_badge_awards WHERE account = 'w01' AND period_id = ?", weekPeriod.id)).badge_id === "weekly_champion",
   JSON.stringify(resumed));
+
+// A JUDGED CORRECTION LEAVES THE FROZEN ORDER ALONE AND FILLS THE VACANCY.
+const corrected = await revokeAwards(env, "week", WEEK_FROM, ["w05"]);
+const correctedRows = JSON.parse((await A.get("SELECT rankings::text AS r FROM record_badge_periods WHERE kind = 'week'")).r);
+check("a judged account loses its award and the place behind it takes the badge",
+  corrected.dropped.join() === "w05" && corrected.kept === 20
+  && !(await A.get("SELECT 1 AS any FROM record_badge_awards WHERE account = 'w05'"))
+  && (await A.get("SELECT badge_id FROM record_badge_awards WHERE account = 'w11'")).badge_id === "weekly_top10"
+  && (await A.get("SELECT badge_id FROM record_badge_awards WHERE account = 'w21'")).badge_id === "weekly_top20"
+  && (await A.get("SELECT COUNT(*) AS n FROM record_badge_awards")).n === 20,
+  JSON.stringify(corrected));
+check("…with the frozen points untouched and no count left at zero",
+  correctedRows.length === 20 && correctedRows.find((r) => r.account === "w06").points === 1_600
+  && correctedRows.find((r) => r.account === "w06").rank === 5
+  && !(await A.get("SELECT 1 AS any FROM state_account_badge_counts WHERE count <= 0")),
+  JSON.stringify(correctedRows.slice(0, 6)));
 
 const month = await settlePeriod(env, "month", NOW);
 const monthStored = JSON.parse((await A.get("SELECT rankings::text AS r FROM record_badge_periods WHERE kind = 'month'")).r);
