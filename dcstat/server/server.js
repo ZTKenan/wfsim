@@ -57,6 +57,14 @@ function sendMethodNotAllowed(req, res) {
     }, { 'Allow': 'GET, HEAD, OPTIONS' });
 }
 
+/** 上游多久没成功刷新就按「数据源失联」处理：至少 2 小时，或两个采样间隔 */
+function feedStale() {
+    if (cfg.demo) return false;
+    const at = core.lastFeedAt();
+    if (!at) return true;
+    return Date.now() - at > Math.max(2 * cfg.sampleMs, 2 * 3600e3);
+}
+
 function metaPayload(req) {
     const state = core.state;
     const es = state.entries;
@@ -74,6 +82,7 @@ function metaPayload(req) {
         upstreamAt: state.upstreamAt,
         upstreamDay: state.upstreamDay,
         lastError: state.lastError,
+        stale: feedStale(),
         curves: Object.keys(state.curves).length,
         nextSampleAt: state.lastSampleAt ? state.lastSampleAt + cfg.sampleMs : null,
         serverTime: Date.now()
@@ -120,8 +129,8 @@ const MIME = {
     '.ico': 'image/x-icon'
 };
 
-function sendStatic(req, res) {
-    let rel = decodeURIComponent((req.url || '/').split('?')[0]);
+function sendStatic(req, res, url) {
+    let rel = decodeURIComponent(url || '/');
     if (rel === '/' || rel === '') rel = '/index.html';
     const file = path.resolve(cfg.siteDir, '.' + rel);
     const relPath = path.relative(cfg.siteDir, file);
@@ -138,11 +147,23 @@ function sendStatic(req, res) {
 
 const server = http.createServer(async (req, res) => {
     const rawUrl = req.url || '/';
-    const url = rawUrl.split('?')[0];
+    let url = rawUrl.split('?')[0];
     const query = new URLSearchParams(rawUrl.split('?')[1] || '');
     const method = (req.method || 'GET').toUpperCase();
 
     try {
+        const basePath = (cfg.basePath || '').replace(/\/+$/, '');
+        if (basePath) {
+            if (url === basePath) {
+                res.writeHead(302, { Location: basePath + '/' + (rawUrl.includes('?') ? '?' + rawUrl.split('?')[1] : '') });
+                return res.end();
+            }
+            if (!url.startsWith(basePath + '/')) {
+                res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+                return res.end('not found');
+            }
+            url = url.slice(basePath.length) || '/';
+        }
         if (method === 'OPTIONS') {
             if (!originAllowed(req)) {
                 res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
@@ -158,16 +179,15 @@ const server = http.createServer(async (req, res) => {
 
         if (url === '/api/meta') return sendJson(req, res, 200, metaPayload(req));
 
-        // 一次拿全：历史 + key→id 映射 + 当前榜单（首屏只发一个请求）
+        // 一次拿全：历史 + 当前全员榜单（首屏只发一个请求）
         if (url === '/api/bootstrap') {
-            let top = [];
+            let members = [];
             try {
                 const snap = core.buildSnapshot(await core.getUpstream(false));
-                top = snap.top.map(p => ({
+                members = snap.members.map(p => ({
                     key: p.key,
                     name: p.name,
                     profile: p.profile,
-                    curve: p.curve,
                     pts: p.pts,
                     week: p.week,
                     recent: p.recent
@@ -185,28 +205,8 @@ const server = http.createServer(async (req, res) => {
                 names: state.names,
                 leftmarks: state.leftmarks,
                 logline: state.logline,
-                keys: { day: core.utcDay(Date.now()), next: state.nextId, map: state.idMap },
-                profiles: state.profiles,
-                top
+                members
             });
-        }
-
-        // 导出：与脚本 v2 导出同格式（附带 curves）
-        if (url === '/api/export') {
-            const today = core.utcDay(Date.now());
-            const days = core.queryDays(query, 0);
-            const history = core.thinByInterval(core.entriesWithin(days), cfg.sampleMs);
-            const payload = {
-                v: 3,
-                exported: new Date().toISOString(),
-                sampleMs: cfg.sampleMs,
-                history,
-                names: core.state.names,
-                profiles: core.state.profiles,
-                curves: core.state.curves
-            };
-            if (Object.keys(core.state.idMap).length) payload.keys = { day: today, next: core.state.nextId, map: core.state.idMap };
-            return sendJson(req, res, 200, payload);
         }
 
         if (url === '/api/history') {
@@ -229,7 +229,11 @@ const server = http.createServer(async (req, res) => {
         }
 
         // 个人曲线：只有公开期间（curve:true）被采样到的账号才有数据
-        if (url === '/api/curves') return sendJson(req, res, 200, curvePayload(query));
+        // 数据源失联时不再展示旧的授权曲线：停采即视为撤回
+        if (url === '/api/curves') {
+            if (feedStale()) return sendJson(req, res, 200, { ok: true, stale: true, curves: [] });
+            return sendJson(req, res, 200, curvePayload(query));
+        }
 
         if (url === '/api/engine-events') {
             // 机器睡眠/定时器停摆后，页面一打开就把引擎检查踢活；client 会在几秒后重取
@@ -255,7 +259,7 @@ const server = http.createServer(async (req, res) => {
 
         if (url.startsWith('/api/')) return sendJson(req, res, 404, { ok: false, error: '未知接口 ' + url });
 
-        return sendStatic(req, res);
+        return sendStatic(req, res, url);
     } catch (e) {
         core.log('[http] ' + method + ' ' + url + ' 出错：' + (e && e.message));
         if (!res.headersSent) sendJson(req, res, e.status || 500, { ok: false, error: e.message || String(e) });
