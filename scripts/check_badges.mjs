@@ -12,7 +12,7 @@
 // only periods the ledger has fully credited while the cron settles only closed ones.
 //   node scripts/check_badges.mjs
 import { readFileSync } from "node:fs";
-import { BADGES, backfillPeriods, badgesArchiveOn, closedDay, closedWindow, contributionOf, contributionState,
+import { BADGES, backfillDays, backfillPeriods, badgesArchiveOn, closedDay, closedWindow, contributionOf, contributionState,
   ledgerThrough, periodStanding, rankBadge, settleBadges, settleDays, settlePeriod } from "../worker/badges.js";
 import { contributionRoute, ranked } from "../worker/contribution.js";
 import { testDb } from "./pg/test_db.mjs";
@@ -237,6 +237,17 @@ check("the previous UTC day settles each account's positive points once",
 check("…and a second pass writes it no more",
   (await settleDays(env, Date.parse("2026-06-10T02:00:00.000Z"))) === 0
   && (await A.get("SELECT COUNT(*) AS n FROM record_contribution_days")).n === 21);
+await A.run("DELETE FROM record_contribution_days WHERE account = 'w01' AND day = '2026-06-09'");
+check("a day that stopped part way is completed on the next pass",
+  (await settleDays(env, Date.parse("2026-06-10T02:00:00.000Z"))) === 1
+  && (await A.get("SELECT COUNT(*) AS n FROM record_contribution_days")).n === 21);
+await A.run("DELETE FROM record_contribution_days");
+const rebuilt = await backfillDays(env, "2026-06-09T00:00:00.000Z", Date.parse("2026-06-10T02:00:00.000Z"));
+check("a hand backfill rebuilds each credited day it is given",
+  rebuilt.settled.length === 1 && rebuilt.settled[0].day === "2026-06-09" && rebuilt.settled[0].written === 21
+  && rebuilt.skipped.length === 0
+  && (await A.get("SELECT COUNT(*) AS n FROM record_contribution_days")).n === 21,
+  JSON.stringify(rebuilt));
 check("no long-term badge before seven contributed days",
   contributionState([]).stage === 0 && contributionState(Array(6).fill("2026-01-01")).stage === 0);
 

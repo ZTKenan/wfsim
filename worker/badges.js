@@ -277,8 +277,9 @@ export async function backfillPeriods(env, kind, since, now = Date.now()) {
 /// THE DAYS AN ACCOUNT SETTLED POINTS IN are what the long-term badges count, so
 /// one run writes every UTC day after the last one it recorded up to the previous
 /// day, once the ledger's ingest has reached it. A day nobody contributed in has
-/// no row and is read again on the next pass; the read is one indexed scan of a
-/// window smaller than a day.
+/// no row and is read again on the next pass, and the newest recorded day is
+/// tried again so a day that stopped part way is completed; the read is one
+/// indexed scan of a window smaller than a day.
 export async function settleDays(env, now = Date.now()) {
   if (!env.ACCOUNTS || !env.LIBRARY) return 0;
   const yesterday = closedDay(now);
@@ -286,19 +287,18 @@ export async function settleDays(env, now = Date.now()) {
   if (!through || through < yesterday.ends_at) return 0;
   const A = env.ACCOUNTS;
   const last = await A.prepare("SELECT MAX(day) AS day FROM record_contribution_days").first();
-  let start = last && last.day ? Date.parse(last.day + "T00:00:00.000Z") + DAY_MS : Date.parse(yesterday.starts_at);
+  let start = last && last.day ? Date.parse(last.day + "T00:00:00.000Z") : Date.parse(yesterday.starts_at);
   if (start > Date.parse(yesterday.starts_at)) start = Date.parse(yesterday.starts_at);
   let written = 0;
   for (let at = start; at <= Date.parse(yesterday.starts_at); at += DAY_MS) written += await settleDayAt(env, at, now);
   return written;
 }
 
-/// ONE UTC DAY SETTLED: its accounts and points written once, by a single
-/// statement that skips a day that already has rows.
+/// ONE UTC DAY SETTLED: every account with points that day is written once, by a
+/// single statement that leaves an account already recorded alone.
 async function settleDayAt(env, start, now) {
   const A = env.ACCOUNTS;
   const day = iso(start).slice(0, 10);
-  if (await A.prepare("SELECT 1 AS any FROM record_contribution_days WHERE day = ?1 LIMIT 1").bind(day).first()) return 0;
   const rows = (await periodStanding(env, iso(start), iso(start + DAY_MS)))
     .map((r) => ({ a: r.account, p: r.points }));
   if (!rows.length) return 0;
@@ -309,6 +309,29 @@ async function settleDayAt(env, start, now) {
      ON CONFLICT (account, day) DO NOTHING`,
   ).bind(JSON.stringify(rows), day, iso(now)).run();
   return meta.changes;
+}
+
+/// EVERY UTC DAY FROM `since` TO THE PREVIOUS DAY, written by hand when the
+/// records have to be rebuilt (a launch backfill, or a repair after a bad run).
+/// A day the ledger has not credited is skipped and reported, never guessed; the
+/// long-term badge reads whatever days exist, so this writes nothing else.
+export async function backfillDays(env, since, now = Date.now()) {
+  if (!env.ACCOUNTS || !env.LIBRARY) return null;
+  const start = Date.parse(since);
+  if (!Number.isFinite(start)) return null;
+  const through = await ledgerThrough(env);
+  const yesterday = closedDay(now);
+  const settled = [];
+  const skipped = [];
+  for (let at = start; at <= Date.parse(yesterday.starts_at); at += DAY_MS) {
+    const day = iso(at).slice(0, 10);
+    if (!through || through < iso(at + DAY_MS)) {
+      skipped.push({ day, waiting: "ledger" });
+      continue;
+    }
+    settled.push({ day, written: await settleDayAt(env, at, now) });
+  }
+  return { from: iso(start).slice(0, 10), to: yesterday.day, settled, skipped };
 }
 
 /// EVERY CLOSED PERIOD OF `kind` SINCE THE LAST ARCHIVED ONE, so a worker that
